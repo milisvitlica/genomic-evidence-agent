@@ -33,3 +33,6 @@ docs/examples/saved_examples/
 
 # OS
 .DS_Store
+
+# Claude Code Skills
+CLAUDE.md

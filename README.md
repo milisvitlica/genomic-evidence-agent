@@ -148,14 +148,22 @@ pytest tests/evals
 Integration and eval tests read `JOINED_DATASET` and `SCORED_VUS` and skip when those files
 are missing. `tests/evals/golden_cases.csv` holds the questions, expected tool calls,
 evidence fields, and answer checks. `pytest tests/evals` checks the cases and the grading
-rules without calling the model, so it prints no report.
+rules without calling the model, so it prints no report. Cases marked `from_data=yes`
+compare the tool's result with the parquet tables read directly, so retraining the model
+does not mean editing those rows. `vus-only-292` keeps its score written in on purpose,
+so a retrain that changes it is noticed.
 
-To ask the real agent the same questions, once, set `OPENAI_API_KEY` in `.env` and run:
+To ask the real agent the same questions, set `OPENAI_API_KEY` in `.env` and run:
 
 ```bash
 EVAL_AGENT=1 pytest tests/evals/test_golden.py -k live_agent -s
 ```
 
-It calls the model and PubMed, so results can vary between runs. It grades the tools the
-agent chose and whether its answer reports what those tools returned, and writes
-`outputs/evals/report.md`: a first line `n_passed / n_total`, a case / pass / fail table, then each answer. `EVAL_CASES=vus-only-292,pubmed-no-papers` limits the cases.
+It calls the model and PubMed, so results vary between runs, and each case is asked 3
+times. It grades the tools the agent chose and whether each answer reports what those
+tools returned, and writes `outputs/evals/report.md`: a first line `n_passed / n_total`
+answers, how many cases passed every run, a table of each case's passed runs and
+problems, then the failing answers (or one answer when all passed).
+`EVAL_CASES=vus-only-292,pubmed-no-papers` limits the cases, `EVAL_REPEATS` sets the
+answers per case, and `EVAL_CONCURRENCY` (default 4) how many run at once. Cases that
+call PubMed run one at a time, to stay under NCBI's rate limit.

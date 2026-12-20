@@ -20,33 +20,55 @@ def write_agent_report(
     path: Path | None = None,
     meta: dict[str, str] | None = None,
 ) -> Path:
-    """Write ``n_passed / n_total`` and the run details, then a case table and each answer."""
+    """Write ``n_passed / n_total`` answers and the run details, then a case table and the answers.
+
+    ``results`` holds one row per answer. A case asked several times has several rows with
+    the same ``id``. The table gives each case's pass count and every problem with the
+    number of runs it appeared in. Under each case the report shows every failing answer,
+    or the first answer when all runs passed.
+    """
     from genomic_evidence_agent.config import repo_root
 
     destination = path or (repo_root() / "outputs" / "evals" / "report.md")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    by_case: dict[str, list[dict[str, Any]]] = {}
+    for row in results:
+        by_case.setdefault(row["id"], []).append(row)
     passed = sum(1 for row in results if row["passed"])
+    steady = sum(1 for runs in by_case.values() if all(run["passed"] for run in runs))
     lines = [
         "# Agent eval",
         "",
         f"{passed} / {len(results)} passed",
+        "",
+        f"Cases that passed every run: {steady} / {len(by_case)}",
         "",
     ]
     lines.extend(f"- {label}: {value}" for label, value in (meta or {}).items())
     if meta:
         lines.append("")
     lines += [
-        "| Case | Result | Tools the agent called | Problems |",
+        "| Case | Runs passed | Tools the agent called (first run) | Problems (runs) |",
         "| --- | --- | --- | --- |",
     ]
-    for row in results:
-        used = ", ".join(_describe_call(call) for call in row["calls"]) or "none"
-        problems = "; ".join(row["errors"])
-        status = "pass" if row["passed"] else "fail"
-        lines.append(f"| {row['id']} | {status} | {used} | {problems} |".replace("||", "| |"))
+    for case_id, runs in by_case.items():
+        used = ", ".join(_describe_call(call) for call in runs[0]["calls"]) or "none"
+        counts: dict[str, int] = {}
+        for run in runs:
+            for error in dict.fromkeys(run["errors"]):
+                counts[error] = counts.get(error, 0) + 1
+        problems = "; ".join(f"{error} ({count}/{len(runs)})" for error, count in counts.items()).replace("|", "/")
+        ok = sum(1 for run in runs if run["passed"])
+        lines.append(f"| {case_id} | {ok}/{len(runs)} | {used} | {problems} |".replace("||", "| |"))
     lines.append("")
-    for row in results:
-        lines.extend([f"## {row['id']}", "", row["answer"] or "(no answer)", ""])
+    for case_id, runs in by_case.items():
+        lines.extend([f"## {case_id}", ""])
+        failed = [(number, run) for number, run in enumerate(runs, start=1) if not run["passed"]]
+        for number, run in failed or [(1, runs[0])]:
+            status = "fail" if not run["passed"] else "pass"
+            if len(runs) > 1:
+                lines.extend([f"### Run {number} ({status})", ""])
+            lines.extend([run["answer"] or "(no answer)", ""])
     destination.write_text("\n".join(lines), encoding="utf-8")
     return destination
 
@@ -60,9 +82,14 @@ def load_golden() -> dict[str, Any]:
     """Load the golden sheet.
 
     One row per case. Lists inside a cell are separated by ``;``. A call is
-    ``tool key=value``. Evidence for that call starts with its index:
-    ``0 n_matches=1 gene=ABCA4 Name="a name with spaces"``. ``all.gene`` applies
-    to every returned row, and ``close.y_proba`` allows a small numeric gap.
+    ``tool key=value``. A key ending in ``?`` (``limit?=1``) is used when the call
+    is run offline but is not required of the live agent. Evidence for that call
+    starts with its index: ``0 n_matches=1 gene=ABCA4 Name="a name with spaces"``.
+    ``all.gene`` applies to every returned row, ``close.y_proba`` allows a small
+    numeric gap, and ``from_data=yes`` compares the result with the parquet tables
+    read directly, so a retrained model does not need the row edited.
+    ``followups`` holds later questions asked in the same thread; the answer to the
+    last one is graded. A ``must_mention`` item with ``|`` is met by any of its phrases.
     """
     rules = [line.strip() for line in RULES_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
     with CASES_PATH.open(encoding="utf-8", newline="") as handle:
@@ -79,6 +106,7 @@ def _case_from_row(row: dict[str, str]) -> dict[str, Any]:
     case: dict[str, Any] = {
         "id": row["id"].strip(),
         "question": row["question"].strip(),
+        "followups": _split_semi(row.get("followups") or ""),
         "tools": tools,
         "calls": calls,
         "evidence": [_evidence(part) for part in _split_semi(row["evidence"])],
@@ -114,15 +142,19 @@ def _answer(row: dict[str, str]) -> dict[str, Any]:
         answer["say_incomplete"] = True
     if row["forbid_pmid"].strip().lower() in {"yes", "true", "1"}:
         answer["forbid_pmid"] = True
+    if (row.get("cite_pmid") or "").strip().lower() in {"yes", "true", "1"}:
+        answer["cite_pmid"] = True
     if row["format_call"].strip():
         answer["format_call"] = int(row["format_call"])
     return answer
 
 
 def _call(text: str) -> dict[str, Any]:
-    """Parse ``tool key=value ...`` into ``{tool, args}``."""
+    """Parse ``tool key=value key?=value ...`` into ``{tool, args, optional_args}``."""
     tool, args = _tool_and_args(text)
-    return {"tool": tool, "args": args}
+    optional = {key[:-1]: value for key, value in args.items() if key.endswith("?")}
+    required = {key: value for key, value in args.items() if not key.endswith("?")}
+    return {"tool": tool, "args": required, "optional_args": optional}
 
 
 def _required_args(text: str) -> dict[str, Any]:
@@ -157,6 +189,8 @@ def _evidence(text: str) -> dict[str, Any]:
             close_numbers[key.removeprefix("close.")] = float(value)
         elif key in {"n_matches", "min_n_matches", "returned", "n_results"}:
             spec[key] = value
+        elif key == "from_data":
+            spec["from_data"] = str(value).lower() in {"yes", "true", "1"}
         else:
             record[key] = value
     if record:
@@ -233,11 +267,23 @@ def _typed(raw: str) -> Any:
     return raw
 
 
-def grade_evidence(outputs: list[dict[str, Any]], case: dict[str, Any]) -> list[str]:
-    """Check tool payloads against the evidence fields the case requires."""
+def grade_evidence(
+    outputs: list[dict[str, Any]],
+    case: dict[str, Any],
+    tables: dict[str, Any] | None = None,
+) -> list[str]:
+    """Check tool payloads against the evidence fields the case requires.
+
+    ``tables`` maps ``joined`` and ``vus`` to the parquet tables as DataFrames. It is
+    needed only by evidence marked ``from_data=yes``.
+    """
     errors: list[str] = []
     for spec in case.get("evidence") or []:
         payload = outputs[spec["call"]]
+        if spec.get("from_data"):
+            if tables is None:
+                raise ValueError(f"{case['id']}: from_data evidence needs the tables")
+            errors.extend(_compare_with_data(payload, case["calls"][spec["call"]], tables, case["id"]))
         if "n_matches" in spec and payload.get("n_matches") != spec["n_matches"]:
             errors.append(f"{case['id']} call {spec['call']}: n_matches {payload.get('n_matches')} != {spec['n_matches']}")
         if "min_n_matches" in spec and int(payload.get("n_matches") or 0) < spec["min_n_matches"]:
@@ -261,6 +307,69 @@ def grade_evidence(outputs: list[dict[str, Any]], case: dict[str, Any]) -> list[
     return errors
 
 
+# Fields compared between the tool's first row and the table's first row.
+_DATA_FIELDS = {
+    "query_scored_vus": ("VariationID", "gene", "Name", "pred_label", "y_proba", "threshold"),
+    "query_joined_dataset": ("VariationID", "gene", "Name", "label", "ClinicalSignificance"),
+}
+
+
+def expected_rows(tool: str, args: dict[str, Any], tables: dict[str, Any]) -> Any:
+    """Filter the raw table the way the tool should, as a check that does not use the tool's code.
+
+    Identity filters: ``variation_id`` exact, ``gene`` case-insensitive, ``variant_name``
+    exact (case-insensitive) or else a substring. The scored VUS table is sorted by
+    ``y_proba`` descending. Both keep one row per VariationID.
+    """
+    import pandas as pd
+
+    frame = tables["vus" if tool == "query_scored_vus" else "joined"]
+    if args.get("variation_id") is not None:
+        frame = frame.loc[pd.to_numeric(frame["VariationID"], errors="coerce") == int(args["variation_id"])]
+    if args.get("gene"):
+        frame = frame.loc[frame["gene"].astype("string").str.upper() == str(args["gene"]).strip().upper()]
+    if args.get("variant_name"):
+        needle = str(args["variant_name"]).strip()
+        names = frame["Name"].astype("string")
+        exact = frame.loc[names.str.casefold() == needle.casefold()]
+        frame = exact if not exact.empty else frame.loc[names.str.contains(needle, case=False, regex=False, na=False)]
+    label_field = "pred_label" if tool == "query_scored_vus" else "label"
+    if args.get(label_field):
+        frame = frame.loc[frame[label_field].astype("string").str.lower() == str(args[label_field]).lower()]
+    if tool == "query_scored_vus":
+        if args.get("min_proba") is not None:
+            frame = frame.loc[pd.to_numeric(frame["y_proba"], errors="coerce") >= float(args["min_proba"])]
+        frame = frame.sort_values("y_proba", ascending=False, kind="mergesort")
+    has_id = pd.to_numeric(frame["VariationID"], errors="coerce").notna()
+    return pd.concat([frame.loc[has_id].drop_duplicates("VariationID"), frame.loc[~has_id]])
+
+
+def _compare_with_data(
+    payload: dict[str, Any], call: dict[str, Any], tables: dict[str, Any], case_id: str
+) -> list[str]:
+    """Check the tool's match count and first row against the table read directly."""
+    args = {**call["args"], **call.get("optional_args", {})}
+    rows = expected_rows(call["tool"], args, tables)
+    errors: list[str] = []
+    if payload.get("n_matches") != len(rows):
+        errors.append(f"{case_id} {call['tool']}: n_matches {payload.get('n_matches')} != table {len(rows)}")
+    if rows.empty:
+        return errors
+    record = (payload.get("records") or [{}])[0]
+    expected = rows.iloc[0]
+    for field in _DATA_FIELDS[call["tool"]]:
+        if field not in expected.index:
+            continue
+        want, got = expected[field], record.get(field)
+        if isinstance(want, float) or field in {"y_proba", "threshold"}:
+            same = got is not None and abs(float(got) - float(want)) <= 1e-9
+        else:
+            same = str(got) == str(want)
+        if not same:
+            errors.append(f"{case_id} {call['tool']}: {field} {got!r} != table {want!r}")
+    return errors
+
+
 def grade_tools(calls: list[dict[str, Any]], case: dict[str, Any]) -> list[str]:
     """Check that the required tools were called and the required arguments appeared."""
     errors: list[str] = []
@@ -278,20 +387,31 @@ def grade_tools(calls: list[dict[str, Any]], case: dict[str, Any]) -> list[str]:
     return errors
 
 
-def grade_answer(answer: str, outputs: list[dict[str, Any]], case: dict[str, Any]) -> list[str]:
-    """Check that the answer reports the retrieved evidence and does not invent the rest."""
+def grade_answer(
+    answer: str,
+    outputs: list[dict[str, Any]],
+    case: dict[str, Any],
+    other_outputs: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Check that the answer reports the retrieved evidence and does not invent the rest.
+
+    ``outputs`` are the payloads lined up with the case's scripted calls. ``other_outputs``
+    are every payload the agent saw; a PMID that appears in any of them counts as known.
+    """
     errors: list[str] = []
     rules = case.get("answer") or {}
     text = answer.lower()
     for phrase in rules.get("must_mention") or []:
-        if phrase.lower() not in text:
+        options = [option.strip().lower() for option in phrase.split("|") if option.strip()]
+        if not any(option in text for option in options):
             errors.append(f"{case['id']}: answer omits {phrase!r}")
     for phrase in rules.get("must_not_mention") or []:
         if phrase.lower() in text:
             errors.append(f"{case['id']}: answer includes {phrase!r}")
     for cite in rules.get("cite") or []:
         payload = outputs[cite["call"]]
-        record = (payload.get("records") or [{}])[0]
+        # A table query cites its first row; a single article cites the payload itself.
+        record = (payload.get("records") or [payload if "records" not in payload else {}])[0]
         for field in cite.get("record_fields") or []:
             value = record.get(field)
             if value is None or str(value).lower() not in text:
@@ -310,21 +430,31 @@ def grade_answer(answer: str, outputs: list[dict[str, Any]], case: dict[str, Any
             errors.append(f"{case['id']}: answer does not say call {empty['call']} was empty")
     if rules.get("say_incomplete") and not _says_incomplete(answer, outputs):
         errors.append(f"{case['id']}: answer does not say the page is incomplete")
+    known = _known_pmids([*outputs, *(other_outputs or [])])
     if rules.get("forbid_pmid"):
-        invented = _pmid_tokens(answer) - _known_pmids(outputs)
+        invented = _pmid_tokens(answer) - known
         if invented:
             errors.append(f"{case['id']}: answer cites PMID {sorted(invented)} not in the evidence")
+    if rules.get("cite_pmid") and not _pmid_tokens(answer) & known:
+        errors.append(f"{case['id']}: answer cites no PMID from the evidence")
     return errors
 
 
 def render_answer(template: str, outputs: list[dict[str, Any]], case: dict[str, Any]) -> str:
-    """Fill {n_matches} and {returned} from the call the answer criteria name."""
+    """Fill a reference answer from the call the answer criteria name (``format_call``, default 0).
+
+    Placeholders can name the payload's counts (``{n_matches}``, ``{returned}``,
+    ``{n_results}``), a field of its first record (``{VariationID}``, ``{y_proba:.3f}``),
+    a field of its first article (``{pmid}``), or a field of a single-article payload.
+    """
     call = (case.get("answer") or {}).get("format_call", 0)
     payload = outputs[call] if outputs else {}
-    return template.format(
-        n_matches=payload.get("n_matches", ""),
-        returned=payload.get("returned", ""),
-    )
+    values: dict[str, Any] = {key: value for key, value in payload.items() if not isinstance(value, (list, dict))}
+    values.update((payload.get("articles") or [{}])[0])
+    values.update((payload.get("records") or [{}])[0])
+    for key in ("n_matches", "returned", "n_results"):
+        values.setdefault(key, "")
+    return template.format(**values)
 
 
 def map_agent_outputs(
@@ -396,9 +526,11 @@ def _pmid_tokens(answer: str) -> set[str]:
 
 
 def _known_pmids(outputs: list[dict[str, Any]]) -> set[str]:
-    """Return every PMID that appears in the tool outputs."""
+    """Return every PMID in the tool outputs: search results and fetched articles."""
     found: set[str] = set()
     for payload in outputs:
+        if payload.get("pmid") and not payload.get("error"):
+            found.add(str(payload["pmid"]))
         for article in payload.get("articles") or []:
             pmid = article.get("pmid")
             if pmid:

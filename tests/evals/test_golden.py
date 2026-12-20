@@ -4,8 +4,9 @@ Offline tests (no model call): check that the system prompt still states the rul
 cases rely on, run each case's scripted tool calls against the classifier tables and a
 mocked PubMed response, and check the grader accepts a good answer and rejects a bad one.
 
-The last test asks the real agent each question once, grades the tools it chose and its
-answer, and writes outputs/evals/report.md. It is skipped unless EVAL_AGENT=1.
+The last test asks the real agent each question EVAL_REPEATS times (default 3), grades
+the tools it chose and each answer, and writes outputs/evals/report.md. It is skipped
+unless EVAL_AGENT=1.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from genomic_evidence_agent.agent.prompts import SYSTEM_PROMPT
-from genomic_evidence_agent.tools.pubmed import search_pubmed
+from genomic_evidence_agent.tools.pubmed import get_article_details, search_pubmed
 from grading import (
     CASES_PATH,
     grade_answer,
@@ -41,9 +42,25 @@ from grading import (
 )
 
 _SECRET = re.compile(r"sk-[A-Za-z0-9_\-\*\.]+")
+_PUBMED_TOOLS = {"search_pubmed", "get_article_details"}
+# PMIDs the offline PubMed mock returns. They are not real articles.
+_MOCK_PMIDS = ("90000001", "90000002")
 
 GOLDEN = load_golden()
 CASES = GOLDEN["cases"]
+
+
+@pytest.fixture(scope="module")
+def tables(catalog):
+    """The two classifier tables read straight from parquet, for ``from_data`` evidence."""
+    import pandas as pd
+
+    from genomic_evidence_agent.tools.classifier import JOINED_TABLE, SCORED_VUS_TABLE
+
+    return {
+        "joined": pd.read_parquet(catalog.paths[JOINED_TABLE]),
+        "vus": pd.read_parquet(catalog.paths[SCORED_VUS_TABLE]),
+    }
 
 
 def test_prompt_still_states_the_rules_the_cases_rely_on():
@@ -62,7 +79,8 @@ def test_scripted_calls_satisfy_the_tool_rules(case):
 def test_golden_retrieval_and_answer_checks(case, request):
     """Retrieval matches the expected evidence, the reference answer passes, and the unfaithful answer fails."""
     outputs = _execute(case, request)
-    assert grade_evidence(outputs, case) == []
+    from_data = any(spec.get("from_data") for spec in case["evidence"])
+    assert grade_evidence(outputs, case, request.getfixturevalue("tables") if from_data else None) == []
     reference = render_answer(case["reference_answer"], outputs, case)
     assert grade_answer(reference, outputs, case) == [], reference
     assert grade_answer(case["unfaithful_answer"], outputs, case) != []
@@ -75,12 +93,24 @@ def test_a_short_brca2_page_does_not_count_as_the_full_tool_plan():
     assert grade_tools(short, case) != []
 
 
+def test_a_pmid_from_get_article_details_counts_as_evidence():
+    """A PMID the agent fetched directly, not found by search, is not flagged as invented."""
+    case = {"id": "direct-pmid", "answer": {"forbid_pmid": True, "cite_pmid": True}}
+    details = {"pmid": "12345678", "title": "A title", "abstract": "An abstract."}
+    assert grade_answer("PMID 12345678 reports this.", [details], case) == []
+    assert grade_answer("PMID 87654321 reports this.", [details], case) != []
+    failed = {"error": "No PubMed record for PMID 12345678.", "pmid": "12345678"}
+    assert grade_answer("PMID 12345678 reports this.", [failed], case) != []
+
+
 def test_live_agent_matches_golden_cases():
-    """Ask the real agent each golden question once and grade the tools it chose and its answer.
+    """Ask the real agent each golden question several times and grade every answer.
 
     Needs EVAL_AGENT=1 and a real OPENAI_API_KEY in .env. It calls the model and PubMed,
-    so the result can vary between runs. EVAL_CASES=id1,id2 limits the cases. The result
-    is written to outputs/evals/report.md.
+    so the result can vary between runs. EVAL_CASES=id1,id2 limits the cases,
+    EVAL_REPEATS (default 3) sets the answers per case, and EVAL_CONCURRENCY (default 4)
+    how many run at once. Cases that call PubMed run one at a time, to stay under NCBI's
+    rate limit. The result is written to outputs/evals/report.md.
     """
     if os.environ.get("EVAL_AGENT") != "1":
         pytest.skip("Set EVAL_AGENT=1 to ask the real agent the golden questions.")
@@ -89,17 +119,19 @@ def test_live_agent_matches_golden_cases():
     wanted = {name.strip() for name in os.environ.get("EVAL_CASES", "").split(",") if name.strip()}
     cases = [case for case in CASES if not wanted or case["id"] in wanted]
     assert cases, f"EVAL_CASES matched no golden case: {sorted(wanted)}"
+    repeats = max(1, int(os.environ.get("EVAL_REPEATS", "3")))
+    concurrency = max(1, int(os.environ.get("EVAL_CONCURRENCY", "4")))
 
     started = datetime.now().astimezone()
-    results = asyncio.run(_ask_agent(cases))
-    path = write_agent_report(results, meta=_run_details(started, len(cases)))
+    results = asyncio.run(_ask_agent(cases, repeats, concurrency))
+    path = write_agent_report(results, meta=_run_details(started, len(cases), repeats))
     passed = sum(1 for row in results if row["passed"])
     print(f"\nagent eval: {passed} / {len(results)} passed -> {path}")
     failed = [row for row in results if not row["passed"]]
     assert not failed, path.read_text(encoding="utf-8")
 
 
-def _run_details(started: datetime, n_cases: int) -> dict[str, str]:
+def _run_details(started: datetime, n_cases: int, repeats: int) -> dict[str, str]:
     """When and what was evaluated, so two reports can be compared."""
     from genomic_evidence_agent.config import get_settings, repo_root
 
@@ -122,42 +154,58 @@ def _run_details(started: datetime, n_cases: int) -> dict[str, str]:
         "Run started": started.strftime("%Y-%m-%d %H:%M:%S %Z (UTC%z)"),
         "Duration": f"{(finished - started).total_seconds():.0f} s",
         "Model": get_settings().model,
-        "Cases": f"{n_cases} of {len(CASES)} (one answer per case)",
+        "Cases": f"{n_cases} of {len(CASES)} ({repeats} answer{'s' if repeats != 1 else ''} per case)",
         "System prompt hash": digest(SYSTEM_PROMPT.encode("utf-8")),
         "Golden cases hash": digest(CASES_PATH.read_bytes()),
         "Git commit": commit or "not available",
     }
 
 
-async def _ask_agent(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+async def _ask_agent(cases: list[dict[str, Any]], repeats: int, concurrency: int) -> list[dict[str, Any]]:
+    """Ask every case ``repeats`` times and return the results grouped by case, in case order.
+
+    Cases that use no PubMed tool run up to ``concurrency`` at a time. Cases that call
+    PubMed run one at a time, since NCBI allows few requests per second without an API key.
+    """
     from genomic_evidence_agent.agent.graph import build_evidence_agent
 
     agent = await build_evidence_agent()
+    tables = asyncio.Semaphore(concurrency)
+    pubmed = asyncio.Semaphore(1)
+
+    async def run(case: dict[str, Any]) -> dict[str, Any]:
+        lane = pubmed if _PUBMED_TOOLS & set(case["tools"]["required"]) else tables
+        async with lane:
+            return await _ask_one(agent, case)
+
     try:
-        return [await _ask_one(agent, case) for case in cases]
+        return await asyncio.gather(*(run(case) for case in cases for _ in range(repeats)))
     finally:
         await agent.aclose()
 
 
 async def _ask_one(agent: Any, case: dict[str, Any]) -> dict[str, Any]:
+    """Ask the case's question and any follow-ups in one new thread, then grade the last answer."""
     from genomic_evidence_agent.api.app import message_text
 
+    config = {"configurable": {"thread_id": f"eval-{case['id']}-{uuid.uuid4().hex[:8]}"}, "recursion_limit": 24}
+    result: dict[str, Any] = {}
     try:
-        result = await agent.graph.ainvoke(
-            {"messages": [{"role": "user", "content": case["question"]}]},
-            config={"configurable": {"thread_id": f"eval-{case['id']}-{uuid.uuid4().hex[:8]}"}, "recursion_limit": 24},
-        )
+        for question in [case["question"], *case["followups"]]:
+            result = await agent.graph.ainvoke({"messages": [{"role": "user", "content": question}]}, config=config)
     except Exception as exc:  # noqa: BLE001 - a failed run is a failed case
         detail = _SECRET.sub("sk-***", f"{type(exc).__name__}: {exc}")[:300]
         return {"id": case["id"], "passed": False, "errors": [f"{case['id']}: agent failed: {detail}"], "calls": [], "answer": ""}
 
+    # The thread state holds every turn, so the calls include those made for earlier questions.
     messages = result.get("messages") or []
     calls = _tool_calls(messages, message_text)
     answer = message_text(messages[-1].content) if messages else ""
     errors = grade_tools(calls, case)
     outputs, missing = map_agent_outputs(case["calls"], calls, case["id"])
     errors.extend(missing)
-    errors.extend(error for error in grade_answer(answer, outputs, case) if error not in errors)
+    every_output = [call["output"] for call in calls]
+    errors.extend(error for error in grade_answer(answer, outputs, case, every_output) if error not in errors)
     return {"id": case["id"], "passed": not errors, "errors": errors, "calls": calls, "answer": answer}
 
 
@@ -198,18 +246,23 @@ def _execute(case: dict[str, Any], request: pytest.FixtureRequest) -> list[dict[
     catalog = None
     if any(call["tool"].startswith("query_") for call in case["calls"]):
         catalog = request.getfixturevalue("catalog")
+    # A case whose evidence expects zero PubMed results gets an empty search.
+    empty = any(spec.get("n_results") == 0 for spec in case["evidence"])
     outputs: list[dict[str, Any]] = []
     for call in case["calls"]:
         tool = call["tool"]
-        args = call["args"]
+        args = {**call["args"], **call.get("optional_args", {})}
         if tool == "query_joined_dataset":
             outputs.append(catalog.query_joined_dataset(**args))
         elif tool == "query_scored_vus":
             outputs.append(catalog.query_scored_vus(**args))
-        elif tool == "search_pubmed":
-            client = _empty_pubmed()
+        elif tool in _PUBMED_TOOLS:
+            client = _mock_pubmed(empty=empty)
             try:
-                outputs.append(search_pubmed(**args, client=client))
+                if tool == "search_pubmed":
+                    outputs.append(search_pubmed(**args, client=client))
+                else:
+                    outputs.append(get_article_details(str(args["pmid"]), client=client))
             finally:
                 client.close()
         else:
@@ -217,10 +270,30 @@ def _execute(case: dict[str, Any], request: pytest.FixtureRequest) -> list[dict[
     return outputs
 
 
-def _empty_pubmed() -> httpx.Client:
-    """Return an HTTP client whose PubMed search always finds no articles."""
+def _mock_pubmed(*, empty: bool) -> httpx.Client:
+    """Return an HTTP client that answers PubMed search, summary and fetch requests offline.
+
+    With ``empty`` the search finds nothing. Otherwise it finds the ``_MOCK_PMIDS``
+    articles, and fetching any PMID returns a short abstract for it.
+    """
     def handler(request: httpx.Request) -> httpx.Response:
-        """Answer every request with an empty PubMed search result."""
-        return httpx.Response(200, json={"esearchresult": {"idlist": []}})
+        """Answer one NCBI E-utilities request by its endpoint."""
+        path = request.url.path
+        if path.endswith("esearch.fcgi"):
+            return httpx.Response(200, json={"esearchresult": {"idlist": [] if empty else list(_MOCK_PMIDS)}})
+        if path.endswith("esummary.fcgi"):
+            result = {
+                pmid: {"title": f"Mock article {pmid}", "source": "Mock J", "pubdate": "2020", "authors": [{"name": "Doe J"}]}
+                for pmid in _MOCK_PMIDS
+            }
+            return httpx.Response(200, json={"result": result})
+        pmid = request.url.params.get("id", "")
+        xml = (
+            "<PubmedArticleSet><PubmedArticle><MedlineCitation><Article>"
+            f"<ArticleTitle>Mock article {pmid}</ArticleTitle>"
+            "<Abstract><AbstractText>ABCA4 p.Val2050Leu was observed in a retinal dystrophy cohort.</AbstractText></Abstract>"
+            "</Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"
+        )
+        return httpx.Response(200, text=xml)
 
     return httpx.Client(transport=httpx.MockTransport(handler))
