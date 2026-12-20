@@ -170,6 +170,10 @@ async def _ask_agent(cases: list[dict[str, Any]], repeats: int, concurrency: int
     from genomic_evidence_agent.agent.graph import build_evidence_agent
 
     agent = await build_evidence_agent()
+    # Load both tables before the runs start. Tools run in worker threads, and runs that
+    # start together would each read the same parquet file into memory at once.
+    agent.catalog.query_joined_dataset(variation_id=0)
+    agent.catalog.query_scored_vus(variation_id=0)
     tables = asyncio.Semaphore(concurrency)
     pubmed = asyncio.Semaphore(1)
 

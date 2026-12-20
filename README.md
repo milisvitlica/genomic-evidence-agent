@@ -30,6 +30,43 @@ Both PubMed tools are served by one MCP server, since they share the NCBI creden
 and rate limit and are used together: search, then fetch an abstract. The API starts that
 server as a stdio process and keeps one session open. Node.js is not required.
 
+## Safeguards while answering
+
+Nothing checks the agent's final answer against the tool results before it is returned.
+The safeguards are in the tools, in the system prompt, and in the trace log.
+
+**Enforced by the code**
+
+- The dataset tools only filter the two tables; they never change or rescore them. They
+  need at least one filter, accept only `pathogenic` or `benign` as a label, and send a VUS
+  request on the joined table to `query_scored_vus`.
+- They return at most 25 rows (10 by default), with `n_matches` beside `returned`, so the
+  agent can tell when a list is partial. Long text fields are cut to 400 characters.
+- Every `query_scored_vus` result carries a note saying the score is computational
+  evidence, not a clinical classification.
+- `search_pubmed` returns at most 20 articles. `get_article_details` returns only what
+  PubMed holds for that PMID, abstract included; there is no full text.
+- A failed tool call (bad filter, missing table, PubMed error) comes back to the agent as
+  an `error` field instead of stopping the request.
+- One request can take at most 24 agent steps. An empty question is rejected with a 422.
+
+**Asked of the model in the system prompt ([prompts.py](src/genomic_evidence_agent/agent/prompts.py)), not enforced**
+
+- Call a tool before stating a label, a score, a protein annotation or a paper.
+- Say so when a tool returns no rows, and say a list is incomplete when rows remain.
+- Quote VariationID, gene, ClinVar label, `pred_label`, `y_proba` and PMID.
+- Call every score computational evidence, not a clinical classification or a diagnosis.
+- Do not invent an abstract.
+
+**Recorded for review**
+
+Each `/evidence` response includes the trace of tool calls and results. The same trace,
+with the question and answer, is appended to `logs/trace.log`, and rejected requests are
+logged there too.
+
+How well the model follows the prompt is measured by the evals under [Tests](#tests),
+not checked per request.
+
 ## Getting started
 
 Python 3.10+.
@@ -146,24 +183,55 @@ pytest tests/evals
 ```
 
 Integration and eval tests read `JOINED_DATASET` and `SCORED_VUS` and skip when those files
-are missing. `tests/evals/golden_cases.csv` holds the questions, expected tool calls,
-evidence fields, and answer checks. `pytest tests/evals` checks the cases and the grading
-rules without calling the model, so it prints no report. Cases marked `from_data=yes`
-compare the tool's result with the parquet tables read directly, so retraining the model
-does not mean editing those rows. `vus-only-292` keeps its score written in on purpose,
-so a retrain that changes it is noticed.
+are missing. None of these commands calls the model.
 
-To ask the real agent the same questions, set `OPENAI_API_KEY` in `.env` and run:
+### Golden set
+
+`tests/evals/golden_cases.csv` holds one question per row, with what a good response
+must do:
+
+- **Tools:** which tools the agent must call, and with which arguments.
+- **Evidence:** what those calls should return.
+- **Answer checks:** values the answer must quote, such as VariationID and `y_proba`;
+  phrases it must or must not contain; whether it must say a table had no row or a list
+  is incomplete; and that every PMID it cites came from a PubMed result.
+- **Two sample answers:** a correct one, which must pass the checks, and an unfaithful
+  one, which must fail them. These show that the checks can tell the two apart.
+
+Answer checks compare the answer with what the tools returned during that run. Expected
+evidence comes from one of two places:
+
+- **Read from the data** (`from_data=yes`): model scores. The test reads the parquet
+  file directly and compares it with the tool's result, so retraining needs no edits.
+- **Written in the CSV:** values that do not depend on the model, such as a ClinVar
+  label or a variant missing from a table.
+
+### Offline eval
+
+`pytest tests/evals` runs each case's expected tool calls against the real tables and a
+mocked PubMed, then grades the two sample answers. It checks the golden set and the
+grader without calling the model.
+
+### Live eval
+
+To ask the real agent the golden questions, set `OPENAI_API_KEY` in `.env` and run:
 
 ```bash
 EVAL_AGENT=1 pytest tests/evals/test_golden.py -k live_agent -s
 ```
 
-It calls the model and PubMed, so results vary between runs, and each case is asked 3
-times. It grades the tools the agent chose and whether each answer reports what those
-tools returned, and writes `outputs/evals/report.md`: a first line `n_passed / n_total`
-answers, how many cases passed every run, a table of each case's passed runs and
-problems, then the failing answers (or one answer when all passed).
-`EVAL_CASES=vus-only-292,pubmed-no-papers` limits the cases, `EVAL_REPEATS` sets the
-answers per case, and `EVAL_CONCURRENCY` (default 4) how many run at once. Cases that
-call PubMed run one at a time, to stay under NCBI's rate limit.
+Each question is asked 3 times, because answers vary between runs. Every answer is graded
+on the tools the agent called and on the answer checks. The test fails if any answer
+fails. It writes `outputs/evals/report.md`, which contains:
+
+- the number of answers that passed, and the number of cases that passed every run;
+- a table of each case's passed runs and its problems;
+- the failing answers, or one answer per case when all passed.
+
+`docs/evals/eval_report.md` is a copy of the latest reviewed run.
+
+| Variable | Effect |
+| --- | --- |
+| `EVAL_CASES=vus-only-292,pubmed-no-papers` | Run only these cases |
+| `EVAL_REPEATS` | Answers per case (default 3) |
+| `EVAL_CONCURRENCY` | Answers run at once (default 4); PubMed cases always run one at a time, to stay under NCBI's rate limit |
