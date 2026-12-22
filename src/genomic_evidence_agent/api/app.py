@@ -119,6 +119,10 @@ def create_app() -> FastAPI:
                     "configurable": {"thread_id": thread_id},
                     "recursion_limit": 24,
                     "callbacks": [timing],
+                    # Shown in LangSmith when LANGSMITH_TRACING=true; ignored otherwise.
+                    "run_name": "evidence",
+                    "tags": ["api"],
+                    "metadata": {"thread_id": thread_id, "model": runtime.model},
                 },
             )
         except Exception as exc:

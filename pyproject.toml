@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 dependencies = [
     "langgraph>=1.2",
     "langchain[mcp]>=1.4",
+    "langchain-anthropic",
     "langchain-openai",
     "fastapi>=0.115",
     "uvicorn[standard]",

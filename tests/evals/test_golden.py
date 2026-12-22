@@ -118,7 +118,7 @@ def test_claims_must_be_credited_to_the_paper():
 def test_live_agent_matches_golden_cases():
     """Ask the real agent each golden question several times and grade every answer.
 
-    Needs EVAL_AGENT=1 and a real OPENAI_API_KEY in .env. It calls the model and PubMed,
+    Needs EVAL_AGENT=1 and a real API key in .env for the MODEL provider. It calls the model and PubMed,
     so the result can vary between runs. EVAL_CASES=id1,id2 limits the cases,
     EVAL_REPEATS (default 3) sets the answers per case, and EVAL_CONCURRENCY (default 4)
     how many run at once. Cases that call PubMed run one at a time, to stay under NCBI's
@@ -126,8 +126,11 @@ def test_live_agent_matches_golden_cases():
     """
     if os.environ.get("EVAL_AGENT") != "1":
         pytest.skip("Set EVAL_AGENT=1 to ask the real agent the golden questions.")
-    if os.environ.get("OPENAI_API_KEY", "") in {"", "test-key"}:
-        pytest.skip("OPENAI_API_KEY is not set to a real key.")
+    from genomic_evidence_agent.config import get_settings
+
+    key_name = "ANTHROPIC_API_KEY" if get_settings().model.startswith("anthropic:") else "OPENAI_API_KEY"
+    if os.environ.get(key_name, "") in {"", "test-key"}:
+        pytest.skip(f"{key_name} is not set to a real key.")
     wanted = {name.strip() for name in os.environ.get("EVAL_CASES", "").split(",") if name.strip()}
     cases = [case for case in CASES if not wanted or case["id"] in wanted]
     assert cases, f"EVAL_CASES matched no golden case: {sorted(wanted)}"
@@ -204,7 +207,14 @@ async def _ask_one(agent: Any, case: dict[str, Any]) -> dict[str, Any]:
     """Ask the case's question and any follow-ups in one new thread, then grade the last answer."""
     from genomic_evidence_agent.api.app import message_text
 
-    config = {"configurable": {"thread_id": f"eval-{case['id']}-{uuid.uuid4().hex[:8]}"}, "recursion_limit": 24}
+    config = {
+        "configurable": {"thread_id": f"eval-{case['id']}-{uuid.uuid4().hex[:8]}"},
+        "recursion_limit": 24,
+        # Shown in LangSmith when LANGSMITH_TRACING=true, so eval runs can be filtered by case.
+        "run_name": "golden-eval",
+        "tags": ["eval", case["id"]],
+        "metadata": {"case_id": case["id"], "model": agent.model},
+    }
     result: dict[str, Any] = {}
     try:
         for question in [case["question"], *case["followups"]]:

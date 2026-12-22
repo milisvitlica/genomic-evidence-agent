@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import httpx
@@ -236,3 +237,20 @@ def test_article_details_retries_a_server_error(sleeps):
         payload = get_article_details("28061825", client=client)
     assert payload["pmid"] == "28061825" and "error" not in payload
     assert sleeps == [1.0]
+
+
+def test_pubmed_functions_do_not_import_the_dataset_code():
+    """A PubMed-only script (such as a scheduled article search) must not pull in pandas or the parquet tables."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, genomic_evidence_agent.tools.pubmed\n"
+        "heavy = sorted(m for m in sys.modules if m.split('.')[0] in {'pandas', 'pyarrow'}"
+        " or m == 'genomic_evidence_agent.tools.classifier')\n"
+        "print(','.join(heavy))"
+    )
+    src = str(Path(__file__).resolve().parents[2] / "src")
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                            env={**os.environ, "PYTHONPATH": src})
+    assert result.stdout.strip() == ""

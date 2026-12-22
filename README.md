@@ -70,6 +70,9 @@ Each `/evidence` response includes the trace of tool calls and results. The same
 with the question and answer, is appended to `logs/trace.log`, and rejected requests are
 logged there too.
 
+With LangSmith tracing on (below), each run's model and tool calls can also be browsed as
+a tree in LangSmith.
+
 How well the model follows the prompt is measured by the evals under [Tests](#tests),
 not checked per request.
 
@@ -88,8 +91,11 @@ cp .env.example .env
 
 Edit `.env`:
 
-- `OPENAI_API_KEY` for the default `openai:gpt-4.1-mini` model. Set `MODEL` to another
-  `provider:name` string and install that provider's package to use a different one.
+- `OPENAI_API_KEY` for the default `openai:gpt-4.1-mini` model.
+- To use Claude Sonnet 5.5 instead, set `MODEL=anthropic:claude-sonnet-5-5` and
+  `ANTHROPIC_API_KEY` (create one in the [Claude Console](https://platform.claude.com/settings/keys)).
+  `MODEL_EFFORT` (`low` to `max`) is optional and trades answer depth against tokens.
+  Any other LangChain `provider:name` string works once that provider's package is installed.
 - `JOINED_DATASET` and `SCORED_VUS` are the two parquet paths. They default to
   `../clinvar-pathogenicity-classifier/data/processed/clinvar_uniprot_joined.parquet` and
   `../clinvar-pathogenicity-classifier/data/processed/vus_inference_predictions.parquet`.
@@ -126,6 +132,23 @@ The PubMed server also runs on its own and speaks MCP on stdin and stdout. It ex
 ```bash
 python -m genomic_evidence_agent.mcp
 ```
+
+## Tracing with LangSmith
+
+LangChain sends traces to [LangSmith](https://smith.langchain.com) when these are set in
+`.env`; no code change is needed:
+
+```bash
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=<your LangSmith key>
+LANGSMITH_PROJECT=genomic-evidence-agent
+```
+
+Each `/evidence` request then appears as a run named `evidence`, tagged `api`, with the
+`thread_id` and model in its metadata. Live eval runs appear as `golden-eval`, tagged
+`eval` and the case id, so a failing case can be opened and its tool calls read.
+Tracing sends the questions, tool results and answers to LangSmith. The offline tests
+turn it off.
 
 ## Rebuild the datasets
 
@@ -221,7 +244,7 @@ grader without calling the model.
 
 ### Live eval
 
-To ask the real agent the golden questions, set `OPENAI_API_KEY` in `.env` and run:
+To ask the real agent the golden questions, set the API key for `MODEL` in `.env` and run:
 
 ```bash
 EVAL_AGENT=1 pytest tests/evals/test_golden.py -k live_agent -s
