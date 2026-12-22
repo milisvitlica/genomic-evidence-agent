@@ -103,6 +103,18 @@ def test_a_pmid_from_get_article_details_counts_as_evidence():
     assert grade_answer("PMID 12345678 reports this.", [failed], case) != []
 
 
+def test_claims_must_be_credited_to_the_paper():
+    """A sentence that cites a PMID must credit the claim to the paper, not state it as fact."""
+    case = {"id": "credit", "answer": {"attribute_claims": True}}
+    details = [{"pmid": "12345678", "title": "A title", "abstract": "An abstract."}]
+    assert grade_answer("PMID 12345678 reports that the variant disrupts splicing.", details, case) == []
+    assert grade_answer("According to PMID 12345678, the variant disrupts splicing.", details, case) == []
+    errors = grade_answer("The variant disrupts splicing (PMID 12345678).", details, case)
+    assert errors == ["credit: answer states PMID 12345678's claim without crediting it"]
+    # Sentences without a PMID are not checked.
+    assert grade_answer("PMID 12345678 found a splice defect. The variant is rare.", details, case) == []
+
+
 def test_live_agent_matches_golden_cases():
     """Ask the real agent each golden question several times and grade every answer.
 

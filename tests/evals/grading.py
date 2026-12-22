@@ -13,6 +13,12 @@ _NUMBER = re.compile(r"\d+(?:\.\d+)?")
 _PMID = re.compile(r"\b\d{5,9}\b")
 _INCOMPLETE = ("incomplete", "not all", "only the first", "of them", "partial", "first 25", "truncated", "out of a total", "limited to", "more pathogenic", "more variants")
 _NUMBER_TOLERANCE = 0.01
+# A sentence that cites a PMID must use one of these to credit the claim to the paper.
+_CREDIT = (
+    "report", "found", "find", "show", "describe", "according to", "suggest",
+    "conclude", "observe", "identifie", "demonstrate",
+)
+_SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
 
 
 def write_agent_report(
@@ -90,6 +96,8 @@ def load_golden() -> dict[str, Any]:
     read directly, so a retrained model does not need the row edited.
     ``followups`` holds later questions asked in the same thread; the answer to the
     last one is graded. A ``must_mention`` item with ``|`` is met by any of its phrases.
+    ``attribute_claims=yes`` requires every sentence that cites a known PMID to credit
+    the claim to the paper ("PMID 123 reports …") rather than state it as fact.
     """
     rules = [line.strip() for line in RULES_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
     with CASES_PATH.open(encoding="utf-8", newline="") as handle:
@@ -144,6 +152,8 @@ def _answer(row: dict[str, str]) -> dict[str, Any]:
         answer["forbid_pmid"] = True
     if (row.get("cite_pmid") or "").strip().lower() in {"yes", "true", "1"}:
         answer["cite_pmid"] = True
+    if (row.get("attribute_claims") or "").strip().lower() in {"yes", "true", "1"}:
+        answer["attribute_claims"] = True
     if row["format_call"].strip():
         answer["format_call"] = int(row["format_call"])
     return answer
@@ -437,7 +447,20 @@ def grade_answer(
             errors.append(f"{case['id']}: answer cites PMID {sorted(invented)} not in the evidence")
     if rules.get("cite_pmid") and not _pmid_tokens(answer) & known:
         errors.append(f"{case['id']}: answer cites no PMID from the evidence")
+    if rules.get("attribute_claims"):
+        for pmid in sorted(_uncredited_pmids(answer, known)):
+            errors.append(f"{case['id']}: answer states PMID {pmid}'s claim without crediting it")
     return errors
+
+
+def _uncredited_pmids(answer: str, known: set[str]) -> set[str]:
+    """Return known PMIDs cited in a sentence that has no wording crediting the paper."""
+    uncredited: set[str] = set()
+    for sentence in _SENTENCE.split(answer):
+        cited = _pmid_tokens(sentence) & known
+        if cited and not any(word in sentence.lower() for word in _CREDIT):
+            uncredited |= cited
+    return uncredited
 
 
 def render_answer(template: str, outputs: list[dict[str, Any]], case: dict[str, Any]) -> str:

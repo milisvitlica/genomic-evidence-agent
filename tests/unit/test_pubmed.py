@@ -2,7 +2,9 @@ import json
 from pathlib import Path
 
 import httpx
+import pytest
 
+from genomic_evidence_agent.tools import pubmed
 from genomic_evidence_agent.tools.pubmed import get_article_details, parse_pubmed_summary, search_pubmed
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
@@ -40,7 +42,7 @@ def test_search_pubmed_uses_esearch_then_esummary():
     def handler(request: httpx.Request) -> httpx.Response:
         """Fake NCBI: esearch returns one id and esummary returns its summary."""
         if request.url.path.endswith("/esearch.fcgi"):
-            assert request.url.params["term"] == "BRCA1"
+            assert request.url.params["term"] == "(BRCA1) NOT preprint[pt]"
             assert request.url.params["api_key"] == "secret"
             return httpx.Response(200, json={"esearchresult": {"idlist": ["42"]}})
         body = {
@@ -66,6 +68,21 @@ def test_search_pubmed_uses_esearch_then_esummary():
     assert article["pmid"] == expected_article["pmid"]
     assert article["title"] == expected_article["title"]
     assert article["journal"] == expected_article["journal"]
+
+
+def test_search_pubmed_can_include_preprints():
+    """With include_preprints the search term is sent unchanged."""
+    terms: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Fake NCBI esearch: record the term and find nothing."""
+        terms.append(request.url.params["term"])
+        return httpx.Response(200, json={"esearchresult": {"idlist": []}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        payload = search_pubmed("BRCA1", include_preprints=True, client=client)
+    assert terms == ["BRCA1"]
+    assert payload == {"query": "BRCA1", "n_results": 0, "articles": []}
 
 
 ARTICLE_XML = """<?xml version="1.0"?>
@@ -134,3 +151,88 @@ def test_get_article_details_reports_an_unknown_pmid():
         payload = get_article_details("999", client=client)
     assert payload["pmid"] == "999"
     assert "No PubMed record" in payload["error"]
+
+
+def _flaky_ncbi(responses):
+    """Fake NCBI that answers each request with the next item: a status code or an exception."""
+    queue = list(responses)
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Return or raise the next queued answer; a 200 is an empty search result."""
+        calls.append(request.url.path)
+        item = queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        status, headers = item if isinstance(item, tuple) else (item, {})
+        return httpx.Response(status, headers=headers, json={"esearchresult": {"idlist": []}})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), calls
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """Record retry delays instead of sleeping."""
+    recorded: list[float] = []
+    monkeypatch.setattr(pubmed, "_sleep", recorded.append)
+    return recorded
+
+
+def test_search_retries_a_server_error(sleeps):
+    """A 500 is retried after 1 s and the second answer is used."""
+    client, calls = _flaky_ncbi([500, 200])
+    with client:
+        payload = search_pubmed("BRCA1", client=client)
+    assert payload["n_results"] == 0 and "error" not in payload
+    assert len(calls) == 2
+    assert sleeps == [1.0]
+
+
+def test_search_honours_retry_after_on_429(sleeps):
+    """A 429 waits as long as the Retry-After header asks."""
+    client, _ = _flaky_ncbi([(429, {"Retry-After": "3"}), 200])
+    with client:
+        assert "error" not in search_pubmed("BRCA1", client=client)
+    assert sleeps == [3.0]
+
+
+def test_search_retries_a_network_error(sleeps):
+    """A dropped connection is retried."""
+    client, calls = _flaky_ncbi([httpx.ConnectError("reset"), 200])
+    with client:
+        assert "error" not in search_pubmed("BRCA1", client=client)
+    assert len(calls) == 2
+
+
+def test_search_gives_up_after_the_last_retry(sleeps):
+    """A server that keeps failing gets four attempts, then the tool returns an error."""
+    client, calls = _flaky_ncbi([503, 503, 503, 503])
+    with client:
+        payload = search_pubmed("BRCA1", client=client)
+    assert "503" in payload["error"]
+    assert len(calls) == 4
+    assert sleeps == [1.0, 2.0, 4.0]
+
+
+def test_a_bad_request_is_not_retried(sleeps):
+    """A 400 means the request itself is wrong, so it fails at once."""
+    client, calls = _flaky_ncbi([400])
+    with client:
+        payload = search_pubmed("BRCA1", client=client)
+    assert "400" in payload["error"]
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_article_details_retries_a_server_error(sleeps):
+    """get_article_details retries too."""
+    queue = [500, 200]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Fail once, then return the sample article."""
+        status = queue.pop(0)
+        return httpx.Response(status, text=ARTICLE_XML if status == 200 else "")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        payload = get_article_details("28061825", client=client)
+    assert payload["pmid"] == "28061825" and "error" not in payload
+    assert sleeps == [1.0]

@@ -7,11 +7,15 @@ over stdio. Neither tool downloads full text.
 
 from __future__ import annotations
 
+import logging
 import re
+import time
 from typing import Any
 from xml.etree import ElementTree
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 ESUMMARY_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
@@ -20,6 +24,44 @@ TOOL_NAME = "genomic-evidence-agent"
 DEFAULT_MAX_RESULTS = 8
 MAX_RESULTS = 20
 _PMID = re.compile(r"\d{1,9}")
+# Retry a request that hit NCBI's rate limit, a server error or a network failure.
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+RETRY_DELAYS = (1.0, 2.0, 4.0)
+MAX_RETRY_AFTER = 10.0
+_sleep = time.sleep  # replaced in tests
+
+
+def _get(http: httpx.Client, url: str, params: dict[str, Any]) -> httpx.Response:
+    """GET with retries, then raise for a bad status.
+
+    A 429, a 5xx in ``RETRY_STATUSES`` or a network error is retried after each delay in
+    ``RETRY_DELAYS``; a ``Retry-After`` header of a few seconds replaces the delay. Other
+    statuses, such as 400, are not retried. After the last attempt the error is raised.
+    """
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            response = http.get(url, params=params)
+        except httpx.TransportError as exc:
+            if delay is None:
+                raise
+            logger.warning("PubMed request failed (%s); retrying in %.0f s", type(exc).__name__, delay)
+        else:
+            if response.status_code not in RETRY_STATUSES or delay is None:
+                response.raise_for_status()
+                return response
+            delay = _retry_after(response) or delay
+            logger.warning("PubMed returned %s; retrying in %.0f s", response.status_code, delay)
+        _sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """Seconds from a numeric ``Retry-After`` header, capped at ``MAX_RETRY_AFTER``."""
+    try:
+        seconds = float(response.headers.get("Retry-After", ""))
+    except ValueError:
+        return None
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER)
 
 
 def parse_pubmed_summary(payload: dict[str, Any], pmids: list[str]) -> list[dict[str, Any]]:
@@ -116,11 +158,11 @@ def get_article_details(
     owns_client = client is None
     http = client or httpx.Client(timeout=30)
     try:
-        response = http.get(
+        response = _get(
+            http,
             EFETCH_URL,
-            params={**_ncbi_params(api_key, email), "db": "pubmed", "id": cleaned, "retmode": "xml"},
+            {**_ncbi_params(api_key, email), "db": "pubmed", "id": cleaned, "retmode": "xml"},
         )
-        response.raise_for_status()
         try:
             article = parse_pubmed_article(response.text, cleaned)
         except ElementTree.ParseError:
@@ -172,30 +214,36 @@ def search_pubmed(
     api_key: str | None = None,
     email: str | None = None,
     client: httpx.Client | None = None,
+    include_preprints: bool = False,
 ) -> dict[str, Any]:
-    """Search PubMed and return article metadata. Full text is not fetched."""
+    """Search PubMed and return article metadata. Full text is not fetched.
+
+    Preprints are excluded unless ``include_preprints`` is set. The returned ``query``
+    is the caller's text, without the preprint filter.
+    """
     text = query.strip()
     if not text:
         return {"error": "Provide a PubMed query."}
+    term = text if include_preprints else f"({text}) NOT preprint[pt]"
     retmax = max(1, min(int(max_results), MAX_RESULTS))
     common = {**_ncbi_params(api_key, email), "retmode": "json"}
 
     owns_client = client is None
     http = client or httpx.Client(timeout=30)
     try:
-        search = http.get(
+        search = _get(
+            http,
             ESEARCH_URL,
-            params={**common, "db": "pubmed", "term": text, "retmax": retmax, "sort": "relevance"},
+            {**common, "db": "pubmed", "term": term, "retmax": retmax, "sort": "relevance"},
         )
-        search.raise_for_status()
         id_list = [str(pmid) for pmid in search.json().get("esearchresult", {}).get("idlist", [])]
         if not id_list:
             return {"query": text, "n_results": 0, "articles": []}
-        summary = http.get(
+        summary = _get(
+            http,
             ESUMMARY_URL,
-            params={**common, "db": "pubmed", "id": ",".join(id_list)},
+            {**common, "db": "pubmed", "id": ",".join(id_list)},
         )
-        summary.raise_for_status()
         articles = parse_pubmed_summary(summary.json(), id_list)
     except httpx.HTTPError as exc:
         return {"error": f"PubMed request failed: {exc}", "query": text}

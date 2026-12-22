@@ -31,7 +31,7 @@ def build_pubmed_server(settings: Settings) -> FastMCP:
         max_results defaults to 8. If that first page is not relevant to the
         question, call again with max_results=20. This returns article metadata
         only, so a later ranking step can reorder these hits. It does not
-        download full text.
+        download full text. Preprints are excluded.
         """
         return search_pubmed(
             query,
