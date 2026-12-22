@@ -1,5 +1,7 @@
 # Genomic Evidence Agent
 
+[![tests](https://github.com/milisvitlica/genomic-evidence-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/milisvitlica/genomic-evidence-agent/actions/workflows/tests.yml)
+
 A research assistant that answers questions about human variants by calling tools.
 It reads two parquet tables built by
 [clinvar-pathogenicity-classifier](https://github.com/milisvitlica/clinvar-pathogenicity-classifier)

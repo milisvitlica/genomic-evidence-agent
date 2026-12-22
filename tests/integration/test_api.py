@@ -49,6 +49,8 @@ def test_health_lists_tools():
     ]
     assert body["pubmed_mcp"]["transport"] == "stdio"
     assert body["pubmed_mcp"]["error"] is None
+    # /health reports whether each table is on disk. In CI the parquet files are absent.
     tables = body["tables"]
-    assert tables["clinvar_uniprot_joined.parquet"]["exists"] is True
-    assert tables["vus_inference_predictions.parquet"]["exists"] is True
+    settings = get_settings()
+    assert tables["clinvar_uniprot_joined.parquet"]["exists"] is settings.joined_dataset.is_file()
+    assert tables["vus_inference_predictions.parquet"]["exists"] is settings.scored_vus.is_file()
