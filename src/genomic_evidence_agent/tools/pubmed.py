@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from datetime import date
 from typing import Any
 from xml.etree import ElementTree
 
@@ -24,6 +25,7 @@ TOOL_NAME = "genomic-evidence-agent"
 DEFAULT_MAX_RESULTS = 8
 MAX_RESULTS = 20
 _PMID = re.compile(r"\d{1,9}")
+_CREDENTIALS = re.compile(r"\b(api_key|email)=[^&\s'\"]+")
 # Retry a request that hit NCBI's rate limit, a server error or a network failure.
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 RETRY_DELAYS = (1.0, 2.0, 4.0)
@@ -53,6 +55,11 @@ def _get(http: httpx.Client, url: str, params: dict[str, Any]) -> httpx.Response
             logger.warning("PubMed returned %s; retrying in %.0f s", response.status_code, delay)
         _sleep(delay)
     raise AssertionError("unreachable")
+
+
+def redact(text: str) -> str:
+    """Hide the NCBI API key and email that httpx error messages carry in the request URL."""
+    return _CREDENTIALS.sub(r"\1=***", text)
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -107,6 +114,22 @@ def parse_pubmed_article(xml_text: str, pmid: str) -> dict[str, Any] | None:
     article = root.find(".//{*}PubmedArticle")
     if article is None:
         return None
+    return _article_record(article, pmid)
+
+
+def parse_pubmed_articles(xml_text: str) -> list[dict[str, Any]]:
+    """Turn an efetch XML response holding several records into one dict per article."""
+    root = ElementTree.fromstring(xml_text)
+    articles = []
+    for article in root.findall(".//{*}PubmedArticle"):
+        pmid = _text(article.find("{*}MedlineCitation/{*}PMID"))
+        if pmid:
+            articles.append(_article_record(article, pmid))
+    return articles
+
+
+def _article_record(article: ElementTree.Element, pmid: str) -> dict[str, Any]:
+    """Metadata plus the abstract from one PubmedArticle element."""
     authors: list[str] = []
     for author in article.findall(".//{*}AuthorList/{*}Author"):
         collective = _text(author.find("{*}CollectiveName"))
@@ -168,7 +191,7 @@ def get_article_details(
         except ElementTree.ParseError:
             return {"error": "PubMed returned an unreadable record.", "pmid": cleaned}
     except httpx.HTTPError as exc:
-        return {"error": f"PubMed request failed: {exc}", "pmid": cleaned}
+        return {"error": f"PubMed request failed: {redact(str(exc))}", "pmid": cleaned}
     finally:
         if owns_client:
             http.close()
@@ -246,8 +269,85 @@ def search_pubmed(
         )
         articles = parse_pubmed_summary(summary.json(), id_list)
     except httpx.HTTPError as exc:
-        return {"error": f"PubMed request failed: {exc}", "query": text}
+        return {"error": f"PubMed request failed: {redact(str(exc))}", "query": text}
     finally:
         if owns_client:
             http.close()
     return {"query": text, "n_results": len(articles), "articles": articles}
+
+
+# Batch helpers for scripts (such as the weekly article search). The agent's tools above
+# stay capped at MAX_RESULTS; these are not exposed to the model.
+BATCH_MAX_RESULTS = 500
+_FETCH_CHUNK = 200
+
+
+def find_pmids_added(
+    query: str,
+    start: date,
+    end: date,
+    *,
+    max_results: int = BATCH_MAX_RESULTS,
+    api_key: str | None = None,
+    email: str | None = None,
+    client: httpx.Client | None = None,
+    include_preprints: bool = False,
+) -> tuple[list[str], int]:
+    """PMIDs matching ``query`` that were added to PubMed between ``start`` and ``end``, inclusive.
+
+    Uses the Entrez date (``edat``), the day a record entered PubMed. The publication
+    date can lie in the past or the future, so it would miss or repeat records between
+    runs. Returns the PMIDs, newest first, and the total count, which is larger than the
+    list when ``max_results`` cut it short. HTTP errors are raised.
+    """
+    term = query.strip() if include_preprints else f"({query.strip()}) NOT preprint[pt]"
+    params = {
+        **_ncbi_params(api_key, email),
+        "db": "pubmed",
+        "term": term,
+        "retmode": "json",
+        "retmax": max(1, min(int(max_results), BATCH_MAX_RESULTS)),
+        "sort": "pub_date",
+        "datetype": "edat",
+        "mindate": start.strftime("%Y/%m/%d"),
+        "maxdate": end.strftime("%Y/%m/%d"),
+    }
+    owns_client = client is None
+    http = client or httpx.Client(timeout=30)
+    try:
+        result = _get(http, ESEARCH_URL, params).json().get("esearchresult", {})
+    finally:
+        if owns_client:
+            http.close()
+    pmids = [str(pmid) for pmid in result.get("idlist", [])]
+    return pmids, int(result.get("count", len(pmids)))
+
+
+def fetch_articles(
+    pmids: list[str],
+    *,
+    api_key: str | None = None,
+    email: str | None = None,
+    client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    """Metadata and abstracts for many PMIDs, fetched 200 per request, in the order given.
+
+    PMIDs that PubMed returns no record for are left out. HTTP errors are raised.
+    """
+    owns_client = client is None
+    http = client or httpx.Client(timeout=60)
+    found: dict[str, dict[str, Any]] = {}
+    try:
+        for i in range(0, len(pmids), _FETCH_CHUNK):
+            chunk = pmids[i : i + _FETCH_CHUNK]
+            response = _get(
+                http,
+                EFETCH_URL,
+                {**_ncbi_params(api_key, email), "db": "pubmed", "id": ",".join(chunk), "retmode": "xml"},
+            )
+            for article in parse_pubmed_articles(response.text):
+                found[article["pmid"]] = article
+    finally:
+        if owns_client:
+            http.close()
+    return [found[pmid] for pmid in pmids if pmid in found]

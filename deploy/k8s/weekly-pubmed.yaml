@@ -1,0 +1,54 @@
+# The weekly PubMed job as a Kubernetes CronJob.
+#
+# It is suspended: deploy/k8s/run-weekly.sh starts minikube, creates one Job from this
+# CronJob, and stops minikube again, because a stopped cluster cannot fire a schedule.
+# On a cluster that stays up, set suspend: false and the schedule takes over. It checks
+# daily; the job itself does nothing until 7 days have passed since the last covered day.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: weekly-pubmed
+spec:
+  suspend: true
+  schedule: "0 10 * * *"
+  # If the cluster was down at 10:00, run once when it is back, within 6 days.
+  startingDeadlineSeconds: 518400
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      # No retry: a failed run sends a notification, and the next trigger tries again.
+      backoffLimit: 0
+      activeDeadlineSeconds: 1200
+      # Delete the finished pod after a day.
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: weekly-pubmed
+              image: genomic-evidence-agent:latest
+              # Built inside minikube by run-weekly.sh; never pulled from a registry.
+              imagePullPolicy: Never
+              command: ["python", "-m", "genomic_evidence_agent.jobs.weekly_pubmed"]
+              # Keys (OPENAI_API_KEY, NCBI_*, NTFY_*) from the secret run-weekly.sh makes from .env.
+              envFrom:
+                - secretRef:
+                    name: weekly-pubmed-env
+              env:
+                - name: REPORTS_DIR
+                  value: /reports
+              resources:
+                requests: {memory: 128Mi, cpu: 100m}
+                limits: {memory: 512Mi}
+              volumeMounts:
+                - name: reports
+                  mountPath: /reports
+          volumes:
+            # minikube mount maps the host's outputs/pubmed here, so reports and state.json
+            # land on your disk and survive minikube stop and delete.
+            - name: reports
+              hostPath:
+                path: /mnt/pubmed-reports
+                type: Directory

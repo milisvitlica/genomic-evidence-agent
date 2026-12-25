@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph.state import CompiledStateGraph
 
 from genomic_evidence_agent.agent.prompts import SYSTEM_PROMPT
 from genomic_evidence_agent.config import Settings, get_settings
+from genomic_evidence_agent.llm import chat_model
 from genomic_evidence_agent.mcp.pubmed_server import PubmedMcp, connect_pubmed_mcp
 from genomic_evidence_agent.tools.classifier import ClassifierCatalog, build_classifier_tools
 
@@ -36,32 +36,6 @@ class EvidenceAgent:
         if self.pubmed_mcp is not None:
             await self.pubmed_mcp.aclose()
             self.pubmed_mcp = None
-
-
-# Claude Sonnet 5.5 can decline a request on safety grounds (stop_reason "refusal").
-# With this beta and fallbacks="default", the API reruns a declined request on a
-# fallback model chosen by the refusal category, inside the same call.
-_FALLBACK_BETA = "server-side-fallback-2026-07-01"
-
-
-def chat_model(settings: Settings) -> Any:
-    """The model ``create_agent`` runs: a ``ChatAnthropic`` for ``anthropic:`` models, else the string.
-
-    LangChain's default ``max_tokens`` for current Claude models is the 128K maximum,
-    which the Anthropic SDK refuses on a non-streaming call, so it is set here.
-    """
-    provider, _, name = settings.model.partition(":")
-    if provider != "anthropic":
-        return settings.model
-    from langchain_anthropic import ChatAnthropic
-
-    return ChatAnthropic(
-        model=name,
-        max_tokens=settings.model_max_tokens,
-        effort=settings.model_effort,
-        betas=[_FALLBACK_BETA],
-        model_kwargs={"fallbacks": "default"},
-    )
 
 
 async def build_evidence_agent(settings: Settings | None = None) -> EvidenceAgent:

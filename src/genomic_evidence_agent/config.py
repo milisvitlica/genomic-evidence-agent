@@ -57,6 +57,20 @@ class Settings(BaseSettings):
     ncbi_api_key: str | None = None
     ncbi_email: str | None = None
 
+    # Weekly PubMed job (jobs/weekly_pubmed.py).
+    reports_dir: Path = _REPO_ROOT / "outputs" / "pubmed"
+    weekly_query: str = (
+        '("variant of uncertain significance"[tiab] OR "variants of uncertain significance"[tiab]'
+        ' OR "variant of unknown significance"[tiab] OR "variants of unknown significance"[tiab]'
+        ' OR VUS[tiab]) AND (classif*[tiab] OR reclassif*[tiab] OR interpret*[tiab])'
+    )
+    weekly_min_days: int = 7
+    weekly_max_articles: int = 200
+    # Push notifications through ntfy (https://ntfy.sh). Unset topic sends nothing.
+    ntfy_topic: str | None = None
+    ntfy_url: str = "https://ntfy.sh"
+    ntfy_token: str | None = None
+
 
 @lru_cache
 def get_settings() -> Settings:

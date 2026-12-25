@@ -146,6 +146,10 @@ LANGSMITH_API_KEY=<your LangSmith key>
 LANGSMITH_PROJECT=genomic-evidence-agent
 ```
 
+If your LangSmith address is not `smith.langchain.com`, also set `LANGSMITH_ENDPOINT` to
+its API address, for example `https://aws.api.smith.langchain.com` for
+`aws.smith.langchain.com`. Without it, every key is rejected with `403 Forbidden`.
+
 Each `/evidence` request then appears as a run named `evidence`, tagged `api`, with the
 `thread_id` and model in its metadata. Live eval runs appear as `golden-eval`, tagged
 `eval` and the case id, so a failing case can be opened and its tool calls read.
@@ -178,6 +182,89 @@ docker run --rm -p 8000:8000 \
 
 Open http://127.0.0.1:8000. `GET /health` shows whether the container can see both files.
 
+## Weekly article search
+
+`python -m genomic_evidence_agent.jobs.weekly_pubmed` looks for new PubMed articles about
+classifying variants of uncertain significance. It is a script, separate from the agent,
+and does not load the parquet tables. Each run:
+
+1. Searches the articles **added to PubMed** from the day after the last covered day
+   through yesterday, so no day is missed or searched twice. Before the first run it
+   covers the last 7 days. It uses the date added (`[edat]`), not the publication date,
+   which can lie months in the past or the future. Preprints are excluded.
+2. Gives each article a category, its genes and variants, and a one-sentence summary,
+   with one model call per article (`MODEL`). Genes and variants that do not appear in
+   the title or abstract are dropped.
+3. Writes `outputs/pubmed/weekly/<last day>.md`, the report with each article's labels,
+   and `<last day>.jsonl`, the same articles with their abstracts.
+   `outputs/pubmed/state.json` keeps the last covered day, where the next run starts.
+4. Sends a push notification when `NTFY_TOPIC` is set (below).
+
+When fewer than 7 days have passed since the last covered day, a run does nothing. The job
+can be triggered daily or at every login and still runs about once a week.
+
+```bash
+python -m genomic_evidence_agent.jobs.weekly_pubmed             # run if 7+ days are due
+python -m genomic_evidence_agent.jobs.weekly_pubmed --due       # exit 0 if due, 1 if not
+python -m genomic_evidence_agent.jobs.weekly_pubmed --force --no-labels   # now, no model calls
+```
+
+With Docker, the same image as the API runs it:
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" --env-file .env -e REPORTS_DIR=/reports \
+  -v "$PWD/outputs/pubmed:/reports" \
+  genomic-evidence-agent python -m genomic_evidence_agent.jobs.weekly_pubmed
+```
+
+`--user` writes the files as you instead of root. Write `.env` values without quotes:
+`docker --env-file` and `kubectl --from-env-file` keep quotes as part of the value, so a
+quoted NCBI key is rejected and a quoted ntfy topic is not found.
+
+### Push notifications
+
+The job posts a short summary to [ntfy](https://ntfy.sh): the number of articles, then
+each title with its PMID, category and genes. A failed run sends a
+high-priority message with the error. Install the ntfy app (Android, iOS) or open
+`https://ntfy.sh/<topic>` in a browser, subscribe to a topic, and set `NTFY_TOPIC` in `.env`.
+On ntfy.sh anyone who knows a topic's name can read it, so pick a long random name.
+
+### On a schedule with minikube
+
+[deploy/k8s/weekly-pubmed.yaml](deploy/k8s/weekly-pubmed.yaml) defines the job as a
+Kubernetes CronJob. [deploy/k8s/run-weekly.sh](deploy/k8s/run-weekly.sh) checks whether a
+run is due, and exits at once if not. If it is due, the script:
+
+1. waits for Docker and starts minikube;
+2. mounts `outputs/pubmed` into the cluster;
+3. builds the image inside minikube the first time;
+4. creates a secret from `.env`;
+5. runs one Job from the CronJob and prints its log;
+6. stops minikube, which frees its memory.
+
+The CronJob is suspended because a stopped cluster cannot fire a schedule: Windows starts
+the script instead. If you leave the cluster running, set `suspend: false` and the CronJob
+takes over.
+
+One-time setup:
+
+1. Docker Desktop: in **Settings → Resources → WSL integration**, turn on your distro.
+   In **General**, turn on **Start Docker Desktop when you sign in**.
+2. minikube: install a current release in WSL, from
+   [minikube start](https://minikube.sigs.k8s.io/docs/start/), Linux x86-64 binary. The
+   snap package is too old for the Docker driver.
+3. Run it once by hand: `deploy/k8s/run-weekly.sh --force`. `--force` runs now and
+   rebuilds the image; use it again after changing the code.
+4. Windows Task Scheduler, **Create Task**:
+   - **Triggers**: *At log on*, delayed by 2 minutes, and *Daily*.
+   - **Action**: program `C:\Windows\System32\wsl.exe`, arguments:
+     `-d <distro> -- bash -lc "~/projects/genomic-evidence-agent/deploy/k8s/run-weekly.sh >> ~/projects/genomic-evidence-agent/logs/weekly.log 2>&1"`.
+     `wsl -l` lists distro names.
+   - **Settings**: *Run task as soon as possible after a scheduled start is missed*.
+
+The computer has to be on. A week when it was off is caught up at the next login, and the
+search starts the day after the last covered day, so the gap is included.
+
 ## Project layout
 
 ```
@@ -186,6 +273,9 @@ src/genomic_evidence_agent/   # application code
   tools/                      # classifier queries and PubMed search
   mcp/                        # PubMed MCP server (stdio)
   api/                        # FastAPI and the browser page
+  jobs/                       # weekly PubMed article search
+  llm.py                      # builds the chat model named by MODEL
+deploy/k8s/                   # CronJob and the minikube runner for the weekly job
 tests/
   fixtures/                   # expected JSON
   unit/                       # individual functions
