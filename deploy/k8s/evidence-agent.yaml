@@ -1,0 +1,87 @@
+# The evidence agent (FastAPI + LangGraph) as a long-running service in Kubernetes.
+#
+# A Deployment keeps one pod running and replaces it if it crashes or fails its health
+# check. A Service gives that pod a stable name and port inside the cluster.
+# deploy/k8s/run-agent.sh applies this, then forwards http://localhost:8000 to the Service.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: evidence-agent
+  labels:
+    app: evidence-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: evidence-agent
+  template:
+    metadata:
+      labels:
+        app: evidence-agent
+    spec:
+      containers:
+        - name: agent
+          # Built inside minikube by run-agent.sh; Never = do not try to pull it from a registry.
+          image: genomic-evidence-agent:latest
+          imagePullPolicy: Never
+          # The image's default command: uvicorn on 0.0.0.0:8000.
+          ports:
+            - name: http
+              containerPort: 8000
+          # Keys and settings from .env (made into a Secret by run-agent.sh).
+          envFrom:
+            - secretRef:
+                name: evidence-agent-env
+          # Entries in env win over envFrom, so these replace the laptop paths from .env.
+          env:
+            - name: JOINED_DATASET
+              value: /data/clinvar_uniprot_joined.parquet
+            - name: SCORED_VUS
+              value: /data/vus_inference_predictions.parquet
+          # Ready = the Service may send it traffic. Live = keep it; after 3 failures in a row
+          # Kubernetes restarts the container. /health is cheap: it does not load the tables.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 3
+          # The joined table takes about 370 MiB once loaded, and reading it peaks near 1 GiB.
+          # Above the limit the container is killed (OOMKilled) and restarted.
+          resources:
+            requests:
+              memory: 768Mi
+              cpu: 250m
+            limits:
+              memory: 1536Mi
+          volumeMounts:
+            - name: classifier-data
+              mountPath: /data
+              readOnly: true
+      volumes:
+        # The classifier repo's data/processed folder, mounted into the node by run-agent.sh.
+        - name: classifier-data
+          hostPath:
+            path: /mnt/classifier-data
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: evidence-agent
+spec:
+  # ClusterIP: reachable only inside the cluster; run-agent.sh port-forwards to it.
+  type: ClusterIP
+  selector:
+    app: evidence-agent
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

@@ -29,13 +29,22 @@ fi
 for _ in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 5; done
 docker info >/dev/null 2>&1 || { log "Docker is not running"; exit 1; }
 
+# If minikube is already up (for example, run-agent.sh is serving the agent), use it and
+# leave it running afterwards; stopping it would take the agent down too.
+WAS_RUNNING=""
+minikube status --format '{{.Host}}' 2>/dev/null | grep -q Running && WAS_RUNNING=1
+
 log "starting minikube"
 minikube start --driver=docker --memory=2048 --cpus=2
 MOUNT_PID=""
 cleanup() {
   [[ -n "$MOUNT_PID" ]] && kill "$MOUNT_PID" 2>/dev/null || true
-  log "stopping minikube"
-  minikube stop
+  if [[ -n "$WAS_RUNNING" ]]; then
+    log "minikube was already running; leaving it up"
+  else
+    log "stopping minikube"
+    minikube stop
+  fi
 }
 trap cleanup EXIT
 
